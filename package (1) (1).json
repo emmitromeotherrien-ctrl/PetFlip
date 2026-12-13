@@ -1,0 +1,13 @@
+{
+  "name": "petflip",
+  "version": "2.0.0",
+  "private": true,
+  "description": "PetFlip: a Pet Simulator 99 trade hub",
+  "main": "petflip-server.js",
+  "scripts": {
+    "start": "node petflip-server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
