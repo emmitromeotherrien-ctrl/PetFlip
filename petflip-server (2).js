@@ -1,0 +1,356 @@
+'use strict';
+/* PetFlip server. No packages to install (Node 18 or newer).
+   Run:  node petflip-server.js   then open the address it prints.
+   Put this file and petflip-index.html (or index.html) in one folder. */
+const http = require('http'), fs = require('fs'), path = require('path'), crypto = require('crypto');
+
+/* ---------- settings (all optional; set them on your host) ---------- */
+const PORT = process.env.PORT || 3000;
+const ADMIN_USERNAME = (process.env.ADMIN_USERNAME || 'Etherrien127').toLowerCase();
+const BOT_NAME = process.env.BOT_NAME || 'PFlipStorage';
+const BOT_USER_ID = (process.env.BOT_USER_ID || '').replace(/\D/g, '');        /* optional: the bot's Roblox user id */
+const PS99_PLACE_ID = (process.env.PS99_PLACE_ID || '8737899170').replace(/\D/g, ''); /* Pet Simulator 99 */
+const ROBLOX_USERS = (process.env.ROBLOX_USERS_URL || 'https://users.roblox.com').replace(/\/$/, '');
+const ROBLOX_API_KEY = (process.env.ROBLOX_API_KEY || '').trim();   /* Open Cloud key, needed to read profile descriptions */
+const ROBLOX_CLOUD = (process.env.ROBLOX_CLOUD_URL || 'https://apis.roblox.com').replace(/\/$/, '');
+const DATA_DIR = process.env.DATA_DIR || __dirname;
+const DATA_FILE = path.join(DATA_DIR, 'data.json');
+/* Free online storage so data survives restarts on hosts that wipe files (Upstash Redis) */
+const REMOTE_URL = (process.env.UPSTASH_REDIS_REST_URL || '').replace(/\/$/, '');
+const REMOTE_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN || '';
+const REMOTE = !!(REMOTE_URL && REMOTE_TOKEN);
+const REMOTE_KEY = 'petflip:db';
+
+const SESSION_DAYS = 7, MAX_BODY = 100 * 1024, MAX_PENDING = 5, MAX_ITEMS = 30, MAX_QTY = 999, MAX_GEMS = 1e13;
+
+/* ---------- storage ---------- */
+let db = { users: {}, requests: [], sessions: {} };
+function normalizeDb() {
+  db.users = db.users && typeof db.users === 'object' ? db.users : {};
+  db.requests = Array.isArray(db.requests) ? db.requests : [];
+  db.sessions = db.sessions && typeof db.sessions === 'object' ? db.sessions : {};
+  Object.keys(db.users).forEach(function (id) {
+    const u = db.users[id];
+    u.userId = u.userId || Number(id); u.gems = Number(u.gems) || 0; u.pets = u.pets && typeof u.pets === 'object' ? u.pets : {};
+  });
+  db.requests.forEach(function (r) { r.items = Array.isArray(r.items) ? r.items : []; r.gems = Number(r.gems) || 0; });
+}
+try { db = Object.assign(db, JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'))); }
+catch (e) {
+  if (e.code !== 'ENOENT') { try { fs.copyFileSync(DATA_FILE, DATA_FILE + '.broken-' + Date.now()); console.error('data.json could not be read; a copy was kept.'); } catch (x) {} }
+}
+normalizeDb();
+
+async function remoteCmd(cmd) {
+  const r = await fetch(REMOTE_URL, { method: 'POST', headers: { Authorization: 'Bearer ' + REMOTE_TOKEN, 'Content-Type': 'application/json' }, body: JSON.stringify(cmd), signal: AbortSignal.timeout(15000) });
+  const j = await r.json().catch(function () { return {}; });
+  if (!r.ok || j.error) throw new Error(j.error || 'the database answered ' + r.status);
+  return j.result;
+}
+let saveTimer = null, remoteBusy = false, remoteDirty = false, remoteReady = !REMOTE;
+async function pushRemote() {
+  if (!REMOTE || !remoteReady || remoteBusy || !remoteDirty) return;
+  remoteBusy = true; remoteDirty = false;
+  let failed = false;
+  try { await remoteCmd(['SET', REMOTE_KEY, JSON.stringify(db)]); }
+  catch (e) { failed = true; remoteDirty = true; console.error('Could not save to the online database:', e.message); }
+  remoteBusy = false;
+  if (failed) setTimeout(pushRemote, 5000); else if (remoteDirty) pushRemote();
+}
+function save() {
+  if (saveTimer) return;
+  saveTimer = setTimeout(function () {
+    saveTimer = null;
+    try { fs.writeFileSync(DATA_FILE + '.tmp', JSON.stringify(db)); fs.renameSync(DATA_FILE + '.tmp', DATA_FILE); }
+    catch (e) { if (!REMOTE) console.error('Could not save data:', e.message); }
+    if (REMOTE) { remoteDirty = true; pushRemote(); }
+  }, REMOTE ? 1200 : 200);
+}
+async function loadRemote() {
+  for (let i = 1; i <= 5; i++) {
+    try {
+      const v = await remoteCmd(['GET', REMOTE_KEY]);
+      if (v) { db = Object.assign({ users: {}, requests: [], sessions: {} }, JSON.parse(v)); normalizeDb(); console.log('Loaded saved data from the online database.'); }
+      else { console.log('The online database is empty, starting from the local data.'); remoteDirty = true; }
+      remoteReady = true; pushRemote(); return;
+    } catch (e) { console.error('Online database not reachable (try ' + i + '):', e.message); await new Promise((r) => setTimeout(r, 2000 * i)); }
+  }
+  console.error('Could not reach the online database. Stopping so saved data is never overwritten.'); process.exit(1);
+}
+let closing = false;
+process.on('SIGTERM', async function () {
+  if (closing) return; closing = true;
+  try { fs.writeFileSync(DATA_FILE, JSON.stringify(db)); } catch (e) {}
+  try { if (REMOTE && remoteReady) await remoteCmd(['SET', REMOTE_KEY, JSON.stringify(db)]); } catch (e) { console.error('Final save failed:', e.message); }
+  process.exit(0);
+});
+
+/* ---------- small helpers ---------- */
+const sha = (s) => crypto.createHash('sha256').update(String(s)).digest('hex');
+const nowIso = () => new Date().toISOString();
+function ipOf(req) { return String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim(); }
+const isHttps = (req) => req.headers['x-forwarded-proto'] === 'https' || !!req.socket.encrypted;
+const hits = {};
+function limited(key, max, windowMs) {
+  const t = Date.now(), list = (hits[key] || []).filter((x) => t - x < windowMs);
+  list.push(t); hits[key] = list; return list.length > max;
+}
+setInterval(function () { const t = Date.now(); Object.keys(hits).forEach((k) => { hits[k] = hits[k].filter((x) => t - x < 3600000); if (!hits[k].length) delete hits[k]; }); }, 600000);
+class HttpError extends Error { constructor(status, message) { super(message); this.status = status; } }
+
+/* "1.5m", "250k", "2 b" or a plain number, in gems */
+function parseGems(v) {
+  if (v === undefined || v === null || v === '') return 0;
+  if (typeof v === 'number') return Number.isFinite(v) ? Math.max(0, Math.floor(v)) : 0;
+  const m = String(v).trim().toLowerCase().replace(/[, _]/g, '').match(/^(\d+(?:\.\d+)?)([kmbt]?)$/);
+  if (!m) throw new HttpError(400, 'Enter gems as a number like 250000 or 250k, 1.5m, 2b.');
+  const mult = { '': 1, k: 1e3, m: 1e6, b: 1e9, t: 1e12 }[m[2]];
+  return Math.floor(parseFloat(m[1]) * mult);
+}
+function cleanName(s) { return String(s || '').normalize('NFKC').replace(/[^\p{L}\p{N} '’.,:!&()+\-]/gu, '').replace(/\s+/g, ' ').trim().slice(0, 60); }
+function cleanItems(raw) {
+  const list = Array.isArray(raw) ? raw.slice(0, MAX_ITEMS * 2) : [], map = {};
+  list.forEach(function (it) {
+    const name = cleanName(typeof it === 'string' ? it : it && it.name);
+    if (!name) return;
+    const q = typeof it === 'string' ? 1 : Math.floor(Number(it && (it.quantity !== undefined ? it.quantity : it.qty)) || 1);
+    const qty = Math.max(1, Math.min(MAX_QTY, q)), key = name.toLowerCase();
+    if (map[key]) map[key].quantity = Math.min(MAX_QTY, map[key].quantity + qty); else map[key] = { name: name, quantity: qty };
+  });
+  const out = Object.keys(map).map((k) => map[k]);
+  if (out.length > MAX_ITEMS) throw new HttpError(400, 'You can include up to ' + MAX_ITEMS + ' different pets in one request.');
+  return out;
+}
+function userOf(id, username) {
+  let u = db.users[id];
+  if (!u) { u = db.users[id] = { userId: Number(id), username: username || 'Player', gems: 0, pets: {}, joined: nowIso() }; }
+  return u;
+}
+function addPets(u, items, sign) {
+  items.forEach(function (it) {
+    const key = it.name.toLowerCase(), cur = u.pets[key] || { name: it.name, qty: 0 };
+    cur.qty += sign * it.quantity;
+    if (cur.qty > 0) u.pets[key] = cur; else delete u.pets[key];
+  });
+}
+function lacks(u, items, gems) {
+  const miss = [];
+  items.forEach(function (it) { const have = (u.pets[it.name.toLowerCase()] || { qty: 0 }).qty; if (have < it.quantity) miss.push(it.name + ' (you have ' + have + ')'); });
+  if (gems > u.gems) miss.push('gems (you have ' + u.gems.toLocaleString('en-US') + ')');
+  return miss;
+}
+const petList = (u) => Object.keys(u.pets).map((k) => ({ name: u.pets[k].name, qty: u.pets[k].qty })).sort((a, b) => a.name.localeCompare(b.name));
+const pubUser = (u) => ({ username: u.username, userId: u.userId, isAdmin: u.username.toLowerCase() === ADMIN_USERNAME });
+const balanceOf = (u) => ({ gems: u.gems, pets: petList(u) });
+
+/* ---------- Roblox ---------- */
+async function roblox(url, opts) {
+  let r;
+  try { r = await fetch(url, Object.assign({ signal: AbortSignal.timeout(9000) }, opts)); }
+  catch (e) { throw new HttpError(502, 'Roblox did not answer. Try again in a moment.'); }
+  if (r.status === 429) throw new HttpError(429, 'Roblox is busy right now. Wait a minute and try again.');
+  if (r.status === 401 || r.status === 403) throw new HttpError(502, 'Roblox rejected the API key. Check ROBLOX_API_KEY on the server.');
+  if (!r.ok) throw new HttpError(502, 'Roblox did not answer. Try again in a moment.');
+  return r.json();
+}
+const WORDS = ['amber','bamboo','cobalt','daisy','ember','frost','galaxy','harbor','ivory','jungle','kiwi','lantern','maple','nebula','ocean','pebble','quartz','raven','sunset','timber','velvet','willow','xenon','yellow','zephyr','comet','drift','echo','feather','glimmer','honey','island','juniper','kite','lunar','meadow','nova','orchid','puzzle','ripple','silver','thunder','umber','violet','winter','yonder','acorn','breeze','canyon','doodle'];
+function makeWords() { const out = []; while (out.length < 6) { const w = WORDS[crypto.randomInt(WORDS.length)]; if (out.indexOf(w) < 0) out.push(w); } return out; }
+const challenges = new Map();
+setInterval(function () { const t = Date.now(); challenges.forEach(function (c, k) { if (c.expires < t) challenges.delete(k); }); Object.keys(db.sessions).forEach(function (k) { if (db.sessions[k].exp < t) delete db.sessions[k]; }); }, 300000);
+
+/* ---------- http ---------- */
+function send(res, status, obj, headers) {
+  const body = JSON.stringify(obj);
+  res.writeHead(status, Object.assign({ 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }, SECURITY, headers || {}));
+  res.end(body);
+}
+const SECURITY = { 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'strict-origin-when-cross-origin', 'X-Frame-Options': 'DENY', 'Permissions-Policy': 'camera=(), microphone=(), geolocation=()' };
+function readBody(req) {
+  return new Promise(function (resolve, reject) {
+    if (req.method !== 'POST') return resolve({});
+    if (!/^application\/json/i.test(req.headers['content-type'] || '')) return reject(new HttpError(415, 'Please use the website to send this.'));
+    let s = '', over = false;
+    req.on('data', function (c) { s += c; if (s.length > MAX_BODY) { over = true; req.destroy(); } });
+    req.on('end', function () { if (over) return reject(new HttpError(413, 'That request is too big.')); try { resolve(s ? JSON.parse(s) : {}); } catch (e) { reject(new HttpError(400, 'That request was not understood.')); } });
+    req.on('error', function () { reject(new HttpError(400, 'That request was not understood.')); });
+  });
+}
+function sessionUser(req) {
+  const m = /(?:^|;\s*)pf_session=([a-f0-9]{64})/.exec(req.headers.cookie || '');
+  if (!m) return null;
+  const s = db.sessions[sha(m[1])];
+  if (!s || s.exp < Date.now()) return null;
+  const u = userOf(s.userId, s.username);
+  const n = Date.now();
+  if (!u.lastSeen || n - Date.parse(u.lastSeen) > 30 * 60000) { u.lastSeen = nowIso(); save(); }
+  return u;
+}
+const publicRequest = (r) => ({ id: r.id, userId: r.userId, username: r.username, type: r.type, items: r.items, gems: r.gems, status: r.status, createdAt: r.createdAt, reviewedAt: r.reviewedAt || null, reviewedBy: r.reviewedBy || null });
+const newId = () => crypto.randomBytes(5).toString('hex').toUpperCase();
+
+const routes = [];
+const route = (method, pattern, opts, fn) => routes.push({ method: method, re: new RegExp('^' + pattern.replace(/:(\w+)/g, '([^/]+)') + '$'), names: (pattern.match(/:(\w+)/g) || []).map((x) => x.slice(1)), opts: opts, fn: fn });
+
+route('GET', '/api/config', {}, function () {
+  const join = BOT_USER_ID && PS99_PLACE_ID ? 'roblox://experiences/start?placeId=' + PS99_PLACE_ID + '&userId=' + BOT_USER_ID : '';
+  const profile = BOT_USER_ID ? 'https://www.roblox.com/users/' + BOT_USER_ID + '/profile' : 'https://www.roblox.com/search/users?keyword=' + encodeURIComponent(BOT_NAME);
+  return { bot: BOT_NAME, botUrl: profile, joinUrl: join, gameUrl: PS99_PLACE_ID ? 'https://www.roblox.com/games/' + PS99_PLACE_ID : '' };
+});
+
+route('POST', '/api/auth/start', { ratekey: 'start', max: 12, window: 600000 }, async function (req, res, ctx) {
+  const username = String(ctx.body.username || '').trim();
+  if (!/^[A-Za-z0-9_]{3,20}$/.test(username)) throw new HttpError(400, 'Enter a valid Roblox username (3 to 20 letters, numbers or underscores).');
+  const j = await roblox(ROBLOX_USERS + '/v1/usernames/users', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ usernames: [username], excludeBannedUsers: true }) });
+  const found = j.data && j.data[0];
+  if (!found) throw new HttpError(404, 'We could not find that Roblox username. Check the spelling.');
+  const words = makeWords(), id = crypto.randomBytes(32).toString('hex');
+  challenges.set(id, { userId: found.id, username: found.name, words: words, expires: Date.now() + 600000, tries: 0 });
+  return { challengeId: id, username: found.name, words: words, expiresInMinutes: 10 };
+});
+
+route('POST', '/api/auth/verify', { ratekey: 'verify', max: 30, window: 600000 }, async function (req, res, ctx) {
+  const id = String(ctx.body.challengeId || ''), c = challenges.get(id);
+  if (!c || c.expires < Date.now()) throw new HttpError(400, 'That verification ran out of time. Start again.');
+  if (++c.tries > 15) { challenges.delete(id); throw new HttpError(429, 'Too many tries. Start again.'); }
+  /* Roblox no longer returns other people's descriptions on the old address, so use Open Cloud when a key is set */
+  const profile = ROBLOX_API_KEY
+    ? await roblox(ROBLOX_CLOUD + '/cloud/v2/users/' + c.userId, { headers: { 'x-api-key': ROBLOX_API_KEY } })
+    : await roblox(ROBLOX_USERS + '/v1/users/' + c.userId);
+  const desc = String((ROBLOX_API_KEY ? profile.about : profile.description) || '').toLowerCase();
+  const missing = c.words.filter((w) => !new RegExp('(^|[^a-z])' + w + '([^a-z]|$)').test(desc));
+  if (!desc) throw new HttpError(400, ROBLOX_API_KEY ? 'Roblox shows an empty description for ' + c.username + '. Check you edited that account and pressed Save.' : 'Roblox is not sharing your description. The site owner needs to add ROBLOX_API_KEY on the server.');
+  if (missing.length) throw new HttpError(400, 'Missing from your description: ' + missing.join(', ') + '.');
+  challenges.delete(id);
+  const u = userOf(c.userId, c.username);
+  u.username = c.username; u.lastSeen = nowIso();
+  const sid = crypto.randomBytes(32).toString('hex');
+  db.sessions[sha(sid)] = { userId: c.userId, username: c.username, exp: Date.now() + SESSION_DAYS * 86400000 };
+  save();
+  ctx.cookie = 'pf_session=' + sid + '; HttpOnly; SameSite=Lax; Path=/; Max-Age=' + SESSION_DAYS * 86400 + (isHttps(req) ? '; Secure' : '');
+  return { user: pubUser(u), balance: balanceOf(u) };
+});
+
+route('POST', '/api/logout', {}, function (req, res, ctx) {
+  const m = /(?:^|;\s*)pf_session=([a-f0-9]{64})/.exec(req.headers.cookie || '');
+  if (m) { delete db.sessions[sha(m[1])]; save(); }
+  ctx.cookie = 'pf_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0';
+  return { ok: true };
+});
+
+route('GET', '/api/me', { auth: true }, function (req, res, ctx) { return { user: pubUser(ctx.user), balance: balanceOf(ctx.user), bot: BOT_NAME }; });
+
+route('GET', '/api/requests', { auth: true }, function (req, res, ctx) {
+  const all = ctx.query.get('all') === '1';
+  if (all && !pubUser(ctx.user).isAdmin) throw new HttpError(403, 'Admin access only.');
+  const status = ctx.query.get('status');
+  let list = db.requests.filter((r) => (all ? true : r.userId === ctx.user.userId) && (!status || r.status === status));
+  list = list.slice().sort((a, b) => (b.createdAt > a.createdAt ? 1 : -1)).slice(0, all ? 300 : 100);
+  return { requests: list.map(publicRequest) };
+});
+
+route('POST', '/api/requests', { auth: true, ratekey: 'req', max: 20, window: 3600000, byUser: true }, function (req, res, ctx) {
+  const u = ctx.user, b = ctx.body, type = String(b.type || '');
+  if (type !== 'deposit' && type !== 'withdraw') throw new HttpError(400, 'Pick deposit or withdraw.');
+  const items = cleanItems(b.items), gems = Math.min(MAX_GEMS, parseGems(b.gems));
+  if (!items.length && !gems) throw new HttpError(400, 'Add at least one pet or an amount of gems.');
+  if (db.requests.filter((r) => r.userId === u.userId && r.status === 'pending').length >= MAX_PENDING) throw new HttpError(400, 'You already have ' + MAX_PENDING + ' requests waiting. Wait for the admin or cancel one.');
+  if (type === 'withdraw') {
+    const miss = lacks(u, items, gems);
+    if (miss.length) throw new HttpError(400, 'You do not have enough: ' + miss.join(', ') + '.');
+    addPets(u, items, -1); u.gems -= gems;            /* held for this withdrawal until it is reviewed */
+  }
+  const r = { id: newId(), userId: u.userId, username: u.username, type: type, items: items, gems: gems, status: 'pending', createdAt: nowIso() };
+  db.requests.unshift(r); save();
+  return { request: publicRequest(r), balance: balanceOf(u), nextStep: type === 'deposit' ? 'Find ' + BOT_NAME + ' on Roblox and join it in Pet Simulator 99, then trade it exactly what you listed. The admin confirms it and it appears in My Items.' : 'The admin will send it to you in Pet Simulator 99 and then confirm.' };
+});
+
+route('POST', '/api/requests/:id/cancel', { auth: true }, function (req, res, ctx) {
+  const r = db.requests.find((x) => x.id === ctx.params.id && x.userId === ctx.user.userId);
+  if (!r) throw new HttpError(404, 'We could not find that request.');
+  if (r.status !== 'pending') throw new HttpError(400, 'That request was already reviewed.');
+  if (r.type === 'withdraw') { addPets(ctx.user, r.items, 1); ctx.user.gems += r.gems; }
+  r.status = 'cancelled'; r.reviewedAt = nowIso(); r.reviewedBy = ctx.user.username; save();
+  return { request: publicRequest(r), balance: balanceOf(ctx.user) };
+});
+
+route('POST', '/api/admin/requests/:id', { auth: true, admin: true }, function (req, res, ctx) {
+  const r = db.requests.find((x) => x.id === ctx.params.id);
+  if (!r) throw new HttpError(404, 'Request not found.');
+  const action = String(ctx.body.action || '');
+  if (action !== 'approve' && action !== 'decline') throw new HttpError(400, 'Invalid action.');
+  if (r.status !== 'pending') throw new HttpError(400, 'That request was already reviewed.');
+  const owner = userOf(r.userId, r.username);
+  if (action === 'approve') { if (r.type === 'deposit') { addPets(owner, r.items, 1); owner.gems += r.gems; } r.status = 'approved'; }
+  else { if (r.type === 'withdraw') { addPets(owner, r.items, 1); owner.gems += r.gems; } r.status = 'declined'; }
+  r.reviewedAt = nowIso(); r.reviewedBy = ctx.user.username; save();
+  return { request: publicRequest(r) };
+});
+
+route('GET', '/api/admin/users', { auth: true, admin: true }, function () {
+  const pending = {};
+  db.requests.forEach(function (r) { if (r.status === 'pending') pending[r.userId] = (pending[r.userId] || 0) + 1; });
+  const users = Object.keys(db.users).map(function (k) { const u = db.users[k]; return { userId: u.userId, username: u.username, joined: u.joined || null, lastSeen: u.lastSeen || null, gems: u.gems, pets: petList(u), pending: pending[u.userId] || 0 }; });
+  users.sort((a, b) => String(b.lastSeen || '').localeCompare(String(a.lastSeen || '')));
+  return { users: users };
+});
+
+route('POST', '/api/admin/adjust', { auth: true, admin: true }, function (req, res, ctx) {
+  const target = db.users[String(ctx.body.userId)];
+  if (!target) throw new HttpError(404, 'That player has not logged in yet.');
+  const items = cleanItems(ctx.body.items);
+  let gems = 0;
+  const raw = ctx.body.gems;
+  if (raw !== undefined && raw !== '' && raw !== null) { const neg = /^\s*-/.test(String(raw)); gems = (neg ? -1 : 1) * Math.min(MAX_GEMS, parseGems(String(raw).replace(/^\s*-/, ''))); }
+  const sign = ctx.body.mode === 'remove' ? -1 : 1;
+  if (!items.length && !gems) throw new HttpError(400, 'Add pets or an amount of gems.');
+  if (sign < 0) { const miss = lacks(target, items, Math.max(0, Math.abs(gems))); if (miss.length) throw new HttpError(400, target.username + ' does not have enough: ' + miss.join(', ') + '.'); }
+  addPets(target, items, sign); target.gems += sign * Math.abs(gems);
+  if (target.gems < 0) target.gems = 0;
+  save();
+  return { ok: true, balance: balanceOf(target) };
+});
+
+/* ---------- pages ---------- */
+function pageFile() { return ['petflip-index.html', 'index.html', path.join('public', 'index.html')].map((f) => path.join(__dirname, f)).find((f) => fs.existsSync(f)); }
+const PAGE = pageFile();
+
+async function handle(req, res) {
+  const url = new URL(req.url, 'http://x'), p = url.pathname;
+  if (p === '/healthz') return send(res, 200, { ok: true });
+  if (p.startsWith('/api/')) {
+    const r = routes.find((x) => x.method === req.method && x.re.test(p));
+    if (!r) return send(res, p === '/api/' || routes.some((x) => x.re.test(p)) ? 405 : 404, { error: 'That does not exist.' });
+    const m = r.re.exec(p), params = {};
+    r.names.forEach((n, i) => { params[n] = decodeURIComponent(m[i + 1]); });
+    const ctx = { params: params, query: url.searchParams, body: {}, user: null, cookie: null };
+    if (r.opts.ratekey && limited(r.opts.ratekey + ':' + ipOf(req), r.opts.max, r.opts.window)) throw new HttpError(429, 'Too many tries. Please wait a few minutes.');
+    if (r.opts.auth) {
+      ctx.user = sessionUser(req);
+      if (!ctx.user) throw new HttpError(401, 'Please log in with Roblox first.');
+      if (r.opts.admin && !pubUser(ctx.user).isAdmin) throw new HttpError(403, 'Admin access only.');
+      if (r.opts.byUser && limited(r.opts.ratekey + ':u' + ctx.user.userId, r.opts.max, r.opts.window)) throw new HttpError(429, 'Too many requests. Please wait a bit.');
+    }
+    ctx.body = await readBody(req);
+    const out = await r.fn(req, res, ctx);
+    return send(res, 200, out, ctx.cookie ? { 'Set-Cookie': ctx.cookie } : {});
+  }
+  if (req.method !== 'GET' && req.method !== 'HEAD') return send(res, 405, { error: 'That does not exist.' });
+  if (!PAGE) { res.writeHead(500, { 'Content-Type': 'text/plain' }); return res.end('petflip-index.html was not found next to this file.'); }
+  res.writeHead(200, Object.assign({ 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' }, SECURITY));
+  return req.method === 'HEAD' ? res.end() : fs.createReadStream(PAGE).pipe(res);
+}
+
+async function boot() {
+  if (REMOTE) await loadRemote();
+  http.createServer(function (req, res) {
+    handle(req, res).catch(function (e) {
+      if (e instanceof HttpError) return send(res, e.status, { error: e.message });
+      console.error(e); send(res, 500, { error: 'Something went wrong on our side. Try again.' });
+    });
+  }).listen(PORT, function () {
+    console.log('PetFlip is running. Open http://localhost:' + PORT);
+    console.log(PAGE ? 'Serving page: ' + path.relative(__dirname, PAGE) : 'Warning: index.html not found.');
+    console.log('Admin: ' + ADMIN_USERNAME + ' | Bot: ' + BOT_NAME + ' | Saving ' + (REMOTE ? 'to the online database' : 'to a local file (lost on restart on free hosts)'));
+  });
+}
+boot();
