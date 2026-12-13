@@ -1,6 +1,6 @@
 {
   "name": "petflip",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "private": true,
   "description": "PetFlip Pet Simulator 99 trade hub",
   "main": "server.js",
