@@ -1,9 +1,1 @@
-{
-  "name": "petflip",
-  "version": "1.0.0",
-  "private": true,
-  "description": "PetFlip Pet Simulator 99 trade hub",
-  "scripts": { "start": "node server.js" },
-  "engines": { "node": ">=18" }
-}
-
+{"name":"petflip","version":"1.0.1","private":true,"description":"PetFlip community trading hub","scripts":{"start":"node server.js"},"engines":{"node":">=18"}}
